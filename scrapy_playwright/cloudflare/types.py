@@ -11,6 +11,11 @@ from playwright.async_api import Page
 
 from scrapy.http import Request
 
+from cityscape.browser.detection import (
+    classify_cloudflare_response,
+    is_private_token_challenge,
+)
+
 
 # ── Challenge classification ──────────────────────────────────────────
 
@@ -75,28 +80,29 @@ def body_has_challenge_markers(body: str) -> bool:
     return any(pat.search(body) for pat in CF_CHALLENGE_BODY_PATTERNS)
 
 
+def _headers_to_text(headers) -> dict:
+    """Convert Scrapy/Playwright headers to a ``{str: str}`` mapping.
+
+    Uses the first value of a multi-valued header and replacement decoding for
+    bytes, matching the classification predicates' existing behavior.
+    """
+    out = {}
+    for key, value in headers.items():
+        name = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else b""
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
+        out[name] = str(value)
+    return out
+
+
 def classify_challenge(response) -> ChallengeType:
-    """Inspect a Scrapy *response* and return its Cloudflare challenge type."""
-    server = response.headers.get(b"Server", b"")
-    if isinstance(server, list):
-        server = server[0]
-    if isinstance(server, bytes):
-        server = server.decode("utf-8", errors="replace")
-    if not server.lower().startswith("cloudflare"):
-        return ChallengeType.NONE
+    """Inspect a Scrapy *response* and return its Cloudflare challenge type.
 
-    if is_private_token_challenge_response(response.url, response.status, response.headers):
-        return ChallengeType.PRIVATE_TOKEN
-
-    if response.status not in (403, 429, 503):
-        return ChallengeType.NONE
-
-    cf_mitigated = response.headers.get(b"Cf-Mitigated", b"")
-    if isinstance(cf_mitigated, list):
-        cf_mitigated = cf_mitigated[0]
-    if isinstance(cf_mitigated, bytes):
-        cf_mitigated = cf_mitigated.decode("utf-8", errors="replace")
-
+    Delegates to the shared ``cityscape.browser.detection`` classifier so the
+    standalone SDK and the Scrapy adapter cannot drift.
+    """
     body = ""
     if response.body:
         try:
@@ -104,54 +110,22 @@ def classify_challenge(response) -> ChallengeType:
         except Exception:
             pass
 
-    # Turnstile markers (most specific first)
-    if (
-        _re.search(r'class="cf-turnstile"', body)
-        or _re.search(r'challenges\.cloudflare\.com/turnstile', body)
-        or _re.search(r'data-sitekey="[0-9A-Za-z]+"', body)
-    ):
-        return ChallengeType.TURNSTILE
-
-    # Managed / captcha challenge
-    if _re.search(
-        r'challenge-platform/\S+orchestrate/(captcha|managed)/v1', body,
-    ):
-        return ChallengeType.MANAGED_CHALLENGE
-
-    # JS challenge
-    if _re.search(
-        r'challenge-platform/\S+orchestrate/jsch/v1', body,
-    ):
-        return ChallengeType.JS_CHALLENGE
-
-    # Cf-Mitigated header fallback
-    if cf_mitigated.lower() == "challenge":
-        return ChallengeType.JS_CHALLENGE
-
-    if response.status == 403:
-        return ChallengeType.PLAIN_403
-
-    return ChallengeType.NONE
+    result = classify_cloudflare_response(
+        url=response.url,
+        status=response.status,
+        headers=_headers_to_text(response.headers),
+        body=body,
+    )
+    return ChallengeType(result.value)
 
 
 def is_private_token_challenge_response(url: str, status: int, headers: dict) -> bool:
-    """Return True when response metadata matches a Cloudflare PAT challenge."""
-    if status != 401:
-        return False
-    if "/cdn-cgi/challenge-platform/" not in url or "pat/" not in url:
-        return False
+    """Return True when response metadata matches a Cloudflare PAT challenge.
 
-    www_authenticate = None
-    for key, value in headers.items():
-        key_str = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
-        if key_str.lower() == "www-authenticate":
-            www_authenticate = value
-            break
-    if isinstance(www_authenticate, list):
-        www_authenticate = www_authenticate[0] if www_authenticate else None
-    if isinstance(www_authenticate, bytes):
-        www_authenticate = www_authenticate.decode("utf-8", errors="replace")
-    return bool(www_authenticate and "PrivateToken challenge=" in str(www_authenticate))
+    Delegates to the shared private-token predicate so the rules stay in one
+    place.
+    """
+    return is_private_token_challenge(url, status, _headers_to_text(headers))
 
 
 def resolve_first_party_url(

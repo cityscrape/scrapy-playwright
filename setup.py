@@ -36,5 +36,7 @@ setuptools.setup(
     install_requires=[
         "scrapy>=2.7",
         "playwright>=1.40",
+        "cityscape-core>=0.1,<0.2",
+        "cityscape-browser>=0.1,<0.2",
     ],
 )

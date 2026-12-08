@@ -54,6 +54,13 @@ from scrapy_playwright.cloudflare.bypass import CloudflareBypass
 from scrapy_playwright.cloudflare.diagnostics import CloudflareDiagnostics
 from scrapy_playwright.cloudflare.remediation import RemediationInput, RemediationManager
 from scrapy_playwright import camoufox_backend
+from cityscape.browser.fetch import (
+    BrowserFetchError as _BrowserFetchError,
+    FetchRequest as _FetchRequest,
+    build_fetch_js as _shared_build_fetch_js,
+    normalize_fetch_response as _shared_normalize_fetch_response,
+    sanitize_fetch_headers as _shared_sanitize_fetch_headers,
+)
 
 logger = logging.getLogger("scrapy-playwright")
 
@@ -1072,86 +1079,18 @@ class PlaywrightEngine:
         body: Optional[str],
         credentials: str,
     ) -> str:
-        fetch_opts: dict = {
-            "method": method,
-            "headers": headers,
-            "credentials": credentials,
-        }
-        if body is not None:
-            fetch_opts["body"] = body
-        opts_json = _json.dumps(fetch_opts, ensure_ascii=False)
-        # Wrap in try/catch so a thrown TypeError ("NetworkError when attempting
-        # to fetch resource", CORS denial, mixed content, etc.) doesn't propagate
-        # out of page.evaluate as an opaque Playwright Error. Returning a tagged
-        # payload lets the Python side log the actual browser-side cause and the
-        # opaque/redirect response type when fetch resolved but the body wasn't
-        # readable.
-        return (
-            f"async () => {{"
-            f"  try {{"
-            f"    const r = await fetch({_json.dumps(url)}, {opts_json});"
-            f"    const hdrs = {{}};"
-            f"    r.headers.forEach((v, k) => {{ hdrs[k] = v; }});"
-            f"    let text = '';"
-            f"    let bodyError = null;"
-            f"    try {{ text = await r.text(); }}"
-            f"    catch (be) {{ bodyError = {{name: be.name, message: String(be)}}; }}"
-            f"    return {{ok: true, status: r.status, statusText: r.statusText,"
-            f"             type: r.type, redirected: r.redirected, finalUrl: r.url,"
-            f"             headers: hdrs, body: text, bodyError: bodyError}};"
-            f"  }} catch (e) {{"
-            f"    return {{ok: false, errorName: e.name || 'UnknownError',"
-            f"             errorMessage: String(e), errorStack: e.stack || null}};"
-            f"  }}"
-            f"}}"
+        return _shared_build_fetch_js(
+            _FetchRequest(
+                url=url,
+                method=method,
+                headers=headers,
+                body=body,
+                credentials=credentials,
+            )
         )
 
-    # Headers that *must* be dropped: passing them to fetch() corrupts the
-    # request because the browser also sets them and the two versions would
-    # collide. ``Cookie`` duplicates the jar attached via ``credentials:
-    # include``; ``Content-Length`` and ``Host`` are derived from the body /
-    # URL and a stale spider-side value desyncs the request frame.
-    _FETCH_DROP_HEADERS = frozenset({
-        "accept-encoding",
-        "connection",
-        "content-length",
-        "cookie",
-        "host",
-        "origin",
-        "priority",
-        "referer",
-        "te",
-        "user-agent",
-    })
-
-    # Headers Firefox treats as "forbidden" in the Fetch spec — it silently
-    # ignores any value we pass and uses its own derived from the live page
-    # context (Origin/Referer/Sec-Fetch-*/Sec-Ch-Ua-*/UA/Accept-Encoding/
-    # Connection/etc.). We let them through anyway so the spider's intent is
-    # visible in the log line and so future Firefox versions that lift the
-    # restriction would honor the spider value automatically.
-    _FETCH_BROWSER_MANAGED_HEADERS = frozenset({
-        "accept-encoding",
-        "connection",
-        "origin",
-        "priority",
-        "referer",
-        "sec-ch-ua",
-        "sec-ch-ua-arch",
-        "sec-ch-ua-bitness",
-        "sec-ch-ua-full-version",
-        "sec-ch-ua-full-version-list",
-        "sec-ch-ua-mobile",
-        "sec-ch-ua-model",
-        "sec-ch-ua-platform",
-        "sec-ch-ua-platform-version",
-        "sec-fetch-dest",
-        "sec-fetch-mode",
-        "sec-fetch-site",
-        "sec-fetch-user",
-        "upgrade-insecure-requests",
-        "user-agent",
-    })
+    # Header filtering now lives in the shared cityscape.browser.fetch module;
+    # _sanitize_fetch_headers below is a compatibility wrapper over it.
 
     _FETCH_COOKIE_RELEVANT_RE = re.compile(
         r"(?:vivareal|grupozap|cf|zap|datadome|dd)", re.IGNORECASE
@@ -1165,36 +1104,11 @@ class PlaywrightEngine:
     def _sanitize_fetch_headers(cls, headers: dict) -> dict:
         """Prepare spider headers for an in-page ``fetch()``.
 
-        Strategy: forward almost everything. Only drop the small set that
-        actively breaks the request when both the spider and the browser try
-        to set it (``Cookie`` / ``Content-Length`` / ``Host``). The larger
-        "browser-managed" group is passed through — Firefox will override it
-        from the live page context per the Fetch spec, but the spider's
-        intended values stay visible in the log.
+        Delegates to the shared ``cityscape.browser.fetch`` filter, preserving
+        the original behavior (drop the conflicting set, pass through the
+        browser-managed set).
         """
-        sanitized: dict = {}
-        dropped: list = []
-        browser_managed: list = []
-        for name, value in headers.items():
-            lname = name.lower()
-            if lname in cls._FETCH_DROP_HEADERS:
-                dropped.append(name)
-                continue
-            if lname in cls._FETCH_BROWSER_MANAGED_HEADERS:
-                browser_managed.append(name)
-            sanitized[name] = value
-        if dropped:
-            logger.info(
-                "[Fetch] Dropping conflicting headers before fetch(): %s",
-                ", ".join(sorted(dropped, key=str.lower)),
-            )
-        if browser_managed:
-            logger.debug(
-                "[Fetch] Forwarding browser-managed headers (Firefox may "
-                "override from page context): %s",
-                ", ".join(sorted(browser_managed, key=str.lower)),
-            )
-        return sanitized
+        return _shared_sanitize_fetch_headers(headers)
 
     @staticmethod
     def _header_value_to_str(value) -> Optional[str]:
@@ -1513,13 +1427,15 @@ class PlaywrightEngine:
         result = await page.evaluate(js_code)
         elapsed = time() - start_time
 
-        if not result.get("ok", True):
+        try:
+            fetch_response = _shared_normalize_fetch_response(result)
+        except _BrowserFetchError as exc:
             # The in-page fetch() threw before producing a Response. Surface
             # the actual browser-side error rather than letting Playwright's
             # generic "NetworkError when attempting to fetch resource" mask it.
-            err_name = result.get("errorName", "UnknownError")
-            err_msg = result.get("errorMessage", "")
-            err_stack = result.get("errorStack")
+            err_name = exc.name
+            err_msg = exc.message
+            err_stack = exc.stack
             post_state = await self._describe_fetch_state(page, request.url)
             logger.error(
                 "[Fetch] <- THROW %s %s name=%s message=%s elapsed=%.3fs "
@@ -1557,8 +1473,8 @@ class PlaywrightEngine:
                 f"(url={request.url})"
             )
 
-        status = result["status"]
-        resp_headers_raw = result.get("headers") or {}
+        status = fetch_response.status
+        resp_headers_raw = fetch_response.headers
         content_encoding = (
             resp_headers_raw.get("content-encoding")
             or resp_headers_raw.get("Content-Encoding")
@@ -1581,30 +1497,30 @@ class PlaywrightEngine:
             "[Fetch] <- %s %s status=%s type=%s redirected=%s finalUrl=%s "
             "elapsed=%.3fs body=%dB resp_headers=%d enc=%s set_cookie=%s",
             request.method, request.url,
-            status, result.get("type"), result.get("redirected"),
-            result.get("finalUrl"), elapsed,
-            len(result.get("body", "") or ""), len(resp_headers_raw),
+            status, fetch_response.response_type, fetch_response.redirected,
+            fetch_response.final_url, elapsed,
+            len(fetch_response.body or ""), len(resp_headers_raw),
             content_encoding or "-",
             ",".join(set_cookie_names) or "-",
         )
         logger.debug(
             "[Fetch] In-page fetch() resolved: statusText=%r headers=%s",
-            result.get("statusText"), resp_headers_raw,
+            fetch_response.status_text, resp_headers_raw,
         )
-        if result.get("bodyError"):
+        if fetch_response.body_error:
             logger.warning(
                 "[Fetch] response.text() failed for %s: %s",
-                request.url, result["bodyError"],
+                request.url, fetch_response.body_error,
             )
         resp_headers = Headers(resp_headers_raw)
         resp_headers.pop("Content-Encoding", None)
-        resp_body_text = result.get("body", "")
+        resp_body_text = fetch_response.body
         body_bytes, encoding = _encode_body(headers=resp_headers, text=resp_body_text)
         request.meta["download_latency"] = elapsed
         # In-page fetch() follows redirects transparently, so Scrapy's
         # RedirectMiddleware never sees a 3xx — expose the outcome via meta.
-        request.meta["playwright_fetch_redirected"] = bool(result.get("redirected"))
-        request.meta["playwright_fetch_final_url"] = result.get("finalUrl")
+        request.meta["playwright_fetch_redirected"] = bool(fetch_response.redirected)
+        request.meta["playwright_fetch_final_url"] = fetch_response.final_url
         self._emit_signal(
             pw_signals.fetch_executed,
             url=request.url,
@@ -1941,7 +1857,7 @@ class PlaywrightEngine:
             pw_ctx = self.contexts.get(context_name)
             if pw_ctx is not None:
                 pw_ctx.forget_page(page or tracked_page)
-                pw_ctx.pool._semaphore.release()
+                pw_ctx.pool.retire(page or tracked_page)
         return cb
 
     def _make_close_context_cb(

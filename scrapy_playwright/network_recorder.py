@@ -21,7 +21,7 @@ from playwright.async_api import (
     Request as PlaywrightRequest,
     Response as PlaywrightResponse,
 )
-from iwantafuckinghouse.processors.har_artifacts import write_har_entry_artifacts
+from cityscape.har import write_har_entry_artifacts
 
 logger = logging.getLogger("scrapy-playwright")
 
