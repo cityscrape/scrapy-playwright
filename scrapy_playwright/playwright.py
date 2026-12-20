@@ -4,6 +4,8 @@ execution (both navigation and fetch modes).
 ``handler.py`` instantiates a :class:`PlaywrightEngine` engine and delegates all
 browser work to it.  Everything Scrapy-specific (Twisted deferreds,
 ``download_request`` branching, ``Config.from_settings``) stays in the handler.
+
+@doc-scout 2026-12-20 agent=claude-code/claude-opus-5-5 session=claude:156ff2ea-25d9-411d-917e-68791f6b3ec6
 """
 
 import asyncio
@@ -1089,6 +1091,37 @@ class PlaywrightEngine:
             )
         )
 
+    @staticmethod
+    def _keep_body_in_page(fetch_js: str, patterns: Dict[str, str]) -> str:
+        """Wrap *fetch_js* so the body is matched in the page and not returned.
+
+        Every body sent over the browser pipe stays in the Playwright driver's
+        native heap when running Camoufox (measured 1:1 with bytes fetched, on
+        playwright 1.58.0), which OOM-kills long-lived workers. Callers that
+        only need a yes/no answer send regexes instead.
+
+        Bodies are still returned for any status other than 2xx/404/410:
+        Cloudflare classification reads them on 403/429/503.
+        """
+        return (
+            "async () => {"
+            # Compiled first so a bad pattern fails before the site is hit.
+            f"  const patterns = Object.entries({_json.dumps(patterns)})"
+            "    .map(([name, source]) => [name, new RegExp(source, 'i')]);"
+            f"  const result = await ({fetch_js})();"
+            "  const dropBody = result.ok && ((result.status >= 200 && result.status < 300)"
+            "    || result.status === 404 || result.status === 410);"
+            "  if (!dropBody) return result;"
+            "  const body = result.body || '';"
+            # null, not false: an unread body is no evidence of absence.
+            "  result.bodyMatches = result.bodyError ? null"
+            "    : Object.fromEntries(patterns.map(([name, re]) => [name, re.test(body)]));"
+            "  result.bodyLength = body.length;"
+            "  result.body = '';"
+            "  return result;"
+            "}"
+        )
+
     # Header filtering now lives in the shared cityscape.browser.fetch module;
     # _sanitize_fetch_headers below is a compatibility wrapper over it.
 
@@ -1385,6 +1418,9 @@ class PlaywrightEngine:
             body=body_str,
             credentials=credentials_mode,
         )
+        body_patterns = request.meta.get("playwright_fetch_body_patterns")
+        if body_patterns is not None:
+            js_code = self._keep_body_in_page(js_code, body_patterns)
         cookie_names = [c["name"] for c in pre_state["cookies_for_url"]]
         logger.info(
             "[Fetch] -> %s %s page=%s cross_origin=%s credentials=%s headers=%d body=%dB "
@@ -1499,7 +1535,7 @@ class PlaywrightEngine:
             request.method, request.url,
             status, fetch_response.response_type, fetch_response.redirected,
             fetch_response.final_url, elapsed,
-            len(fetch_response.body or ""), len(resp_headers_raw),
+            result.get("bodyLength", len(fetch_response.body or "")), len(resp_headers_raw),
             content_encoding or "-",
             ",".join(set_cookie_names) or "-",
         )
@@ -1521,6 +1557,8 @@ class PlaywrightEngine:
         # RedirectMiddleware never sees a 3xx — expose the outcome via meta.
         request.meta["playwright_fetch_redirected"] = bool(fetch_response.redirected)
         request.meta["playwright_fetch_final_url"] = fetch_response.final_url
+        if body_patterns is not None:
+            request.meta["playwright_fetch_body_matches"] = result.get("bodyMatches")
         self._emit_signal(
             pw_signals.fetch_executed,
             url=request.url,

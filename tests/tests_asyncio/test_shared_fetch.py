@@ -168,3 +168,67 @@ def test_download_with_fetch_locked_raises_runtime_error_on_browser_throw():
             await engine._download_with_fetch_locked(request, None)
 
     asyncio.run(run())
+
+
+# ── playwright_fetch_body_patterns: keep the body inside the page ──────────
+
+import json
+import subprocess
+
+from playwright._impl._driver import compute_driver_executable
+
+
+def _run_in_node(patterns, *, status=200, body="", read_error=False):
+    """Run the real in-page JavaScript against a stubbed ``fetch()``."""
+    fetch_js = PlaywrightEngine.build_fetch_js(
+        url="https://catalog.example/x", method="GET", headers={}, body=None,
+        credentials="same-origin",
+    )
+    read = "throw new TypeError('aborted')" if read_error else f"return {json.dumps(body)}"
+    script = (
+        f"globalThis.fetch = async () => ({{status: {status}, statusText: '', type: 'basic',"
+        " redirected: false, url: 'https://catalog.example/x', headers: new Map(),"
+        f" text: async () => {{ {read}; }}}});"
+        f"({PlaywrightEngine._keep_body_in_page(fetch_js, patterns)})()"
+        ".then(r => console.log(JSON.stringify(r)));"
+    )
+    driver = compute_driver_executable()
+    node = driver[0] if isinstance(driver, tuple) else driver
+    out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=20)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+@pytest.mark.parametrize("status", [200, 404, 410])
+def test_body_patterns_match_in_page_and_drop_body(status):
+    result = _run_in_node({"gone": "NOINDEX", "other": "absent"}, status=status, body="é🏠 noindex")
+    assert result["body"] == ""
+    assert result["bodyLength"] == len("é🏠 noindex") + 1  # UTF-16 units
+    assert result["bodyMatches"] == {"gone": True, "other": False}
+
+
+@pytest.mark.parametrize("status", [403, 429, 503])
+def test_body_patterns_keep_body_cloudflare_detection_needs(status):
+    result = _run_in_node({}, status=status, body="challenge")
+    assert result["body"] == "challenge"
+    assert "bodyMatches" not in result
+
+
+def test_unread_body_reports_no_matches_instead_of_false():
+    assert _run_in_node({"gone": "noindex"}, read_error=True)["bodyMatches"] is None
+
+
+@pytest.mark.parametrize("matches", [{"gone": True}, None])
+def test_download_exposes_body_matches_in_meta(matches):
+    async def run():
+        engine = _make_engine()
+        _stub_engine(engine, {
+            "ok": True, "status": 200, "headers": {"content-type": "text/html"},
+            "body": "", "bodyLength": 500_000, "bodyMatches": matches, "bodyError": None,
+        })
+        request = Request("https://catalog.example/x", meta={"playwright_fetch_body_patterns": {"gone": "x"}})
+        response = await engine._download_with_fetch_locked(request, None)
+        assert response.body == b""
+        assert response.meta["playwright_fetch_body_matches"] == matches
+
+    asyncio.run(run())

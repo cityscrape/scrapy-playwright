@@ -454,6 +454,19 @@ return scrapy.Request(
 )
 ```
 
+### `playwright_fetch_body_patterns`
+Type `Optional[dict]`, default `None`
+
+Only for `playwright_fetch` requests. A `{name: regex source}` mapping, matched
+case-insensitively against the body **inside the page**. For 2xx, 404 and 410
+responses the body is then not transferred: `response.body` is empty and
+`response.meta["playwright_fetch_body_matches"]` holds `{name: bool}`, or `None`
+if the body could not be read. Other statuses return the body as usual, with
+matches set to `None`. Pass `{}` to drop the body without matching anything.
+
+Use it on long-lived crawlers that only need a yes/no answer: with Camoufox,
+transferred bodies accumulate in the Playwright driver process.
+
 ### `playwright_include_page`
 Type `bool`, default `False`
 
